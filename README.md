@@ -8,7 +8,12 @@ Full-screen album artwork for whatever is playing on your Plex server. It's a st
 
 1. **Sign in with Plex.** This is the standard Plex PIN sign-in. Your token is saved in this browser's `localStorage` only.
 2. The page asks plex.tv for your servers. It then connects to your server's secure `*.plex.direct` address, trying the local address first, then the remote one, then Plex Relay.
-3. Every 3 seconds it polls `/status/sessions` and shows the cover of the track that's playing. A blurred copy fills the rest of the screen.
+3. Every 3 seconds it polls `/status/sessions` and shows the cover of the track that's playing on a black background.
+
+## No browser chrome
+
+- **In a browser tab:** the first click, tap or key press goes fullscreen, which hides the address bar and tabs. Add `?fs=0` to turn this off.
+- **As an app (best for a dedicated screen):** install it so it always opens fullscreen with no browser UI. In Chrome or Edge, use ⋮ → Cast, save and share → Install page as app. On iPhone or iPad, use Share → Add to Home Screen.
 
 ## Controls
 

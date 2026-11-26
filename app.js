@@ -196,7 +196,6 @@
 
   // ---------- UI: artwork ----------
   const art = [$('artA'), $('artB')];
-  const bg = [$('bgA'), $('bgB')];
   let front = 0;
   let currentArtUrl = null;
   let metaFlashUntil = 0;
@@ -215,7 +214,6 @@
     currentArtUrl = url;
     if (!url) {
       art.forEach((a) => a.classList.remove('on'));
-      bg.forEach((b) => b.classList.remove('on'));
       return;
     }
     const img = new Image();
@@ -223,9 +221,8 @@
       if (currentArtUrl !== url) return;
       const back = 1 - front;
       art[back].src = url;
-      bg[back].style.backgroundImage = `url("${url.replace(/"/g, '%22')}")`;
-      art[back].classList.add('on'); bg[back].classList.add('on');
-      art[front].classList.remove('on'); bg[front].classList.remove('on');
+      art[back].classList.add('on');
+      art[front].classList.remove('on');
       front = back;
     };
     img.src = url;
@@ -337,9 +334,23 @@
 
   function toggleFullscreen() {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    else document.documentElement.requestFullscreen?.().catch(() => {});
+    else document.documentElement.requestFullscreen?.({ navigationUI: 'hide' }).catch(() => {});
   }
   $('stage').addEventListener('dblclick', toggleFullscreen);
+
+  // Browsers only allow fullscreen from a user gesture, so go fullscreen on the
+  // first click, tap or key press on the artwork. Installed as an app
+  // (manifest display: fullscreen) there is no browser chrome to begin with.
+  const standalone = matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || navigator.standalone;
+  let autoFsDone = !!standalone || params.get('fs') === '0';
+  function autoFullscreen(e) {
+    if (autoFsDone || !panel.hidden || e.target === $('gear')) return;
+    if (!document.documentElement.requestFullscreen) { autoFsDone = true; return; }
+    autoFsDone = true;
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+  }
+  $('stage').addEventListener('click', autoFullscreen);
+  addEventListener('keydown', (e) => { if (e.key !== 'f' && e.key !== 'F') autoFullscreen(e); });
   addEventListener('keydown', (e) => {
     if (e.target instanceof HTMLInputElement) return;
     if (e.key === 'f' || e.key === 'F') toggleFullscreen();

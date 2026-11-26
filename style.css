@@ -11,17 +11,6 @@ body.idle-cursor, body.idle-cursor * { cursor: none !important; }
 
 #stage { position: fixed; inset: 0; }
 
-/* Blurred, darkened copy of the cover fills the letterbox area */
-.layer.bg {
-  position: absolute;
-  inset: -10%;
-  background-size: cover;
-  background-position: center;
-  filter: blur(60px) saturate(1.4) brightness(0.45);
-  opacity: 0;
-  transition: opacity 1.2s ease;
-}
-
 /* The cover itself: as large as fits, always square */
 .art {
   position: absolute;
@@ -33,11 +22,10 @@ body.idle-cursor, body.idle-cursor * { cursor: none !important; }
   object-fit: cover;
   opacity: 0;
   transition: opacity 1.2s ease, filter 1s ease;
-  box-shadow: 0 0 80px rgba(0, 0, 0, 0.6);
 }
 .on { opacity: 1 !important; }
 body.paused .art { filter: brightness(0.55) grayscale(0.3); }
-body.mode-fill .art { width: 100vw; height: 100vh; box-shadow: none; }
+body.mode-fill .art { width: 100vw; height: 100vh; }
 
 #meta {
   position: absolute;
