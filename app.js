@@ -226,9 +226,18 @@
   }
 
   function showSignIn(msg) {
+    // On https (GitHub Pages) most browsers block requests to the http bridge, so the
+    // reliable way to Sonos / Apple TV / Music is to open the bridge's own copy of this page.
+    const bridgeBlocked = location.protocol === 'https:' && bridge.base && !bridge.ok;
     showPanel(msg || 'Shows full-screen cover art for whatever is playing at home.', (body) => {
-      body.append(button('Sign in with Plex', 'primary', () => startSignIn().catch(fatal)));
-      if (bridge.base) {
+      if (bridgeBlocked) {
+        body.append(button('Open home display (Sonos, Apple TV, Music)', 'primary', () => {
+          location.href = bridge.base + '/' + location.search;
+        }));
+        body.append(hint(`Opens ${bridge.base.replace(/^https?:\/\//, '')}, the bridge's copy of this page. Works on your home network.`));
+      }
+      body.append(button('Sign in with Plex', bridgeBlocked ? 'secondary' : 'primary', () => startSignIn().catch(fatal)));
+      if (bridge.base && !bridgeBlocked) {
         body.append(button('Continue without Plex', 'secondary', () => {
           settings.skipPlex = true; saveSettings(); hidePanel(); startPolling();
         }));
