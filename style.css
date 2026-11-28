@@ -91,4 +91,21 @@ body.active #gear, #gear:focus-visible { opacity: 1; }
 #panel button.secondary, #panel .server { background: #333; color: #fff; }
 #panel button.secondary { text-align: center; }
 #panel .server small { display: block; font-weight: 400; opacity: 0.6; }
-#panel .hint { font-size: 13px; opacity: 0.6; }
+#panel .hint { font-size: 13px; opacity: 0.6; margin: 4px 0 12px; }
+#panel label.field { display: block; margin: 14px 0 4px; font-weight: 600; }
+#panel .row { display: flex; gap: 8px; margin-top: 6px; }
+#panel input[type="text"], #panel select {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid #444;
+  border-radius: 10px;
+  background: #111;
+  color: #fff;
+  font: inherit;
+  font-weight: 400;
+}
+#panel .row input[type="text"] { margin-top: 0; }
+#panel button.small { width: auto; margin: 0; padding: 10px 14px; }

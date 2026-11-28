@@ -1,6 +1,6 @@
 # Plex Now Playing
 
-Full-screen album artwork for whatever is playing on your Plex server. It's a static page that runs on GitHub Pages and needs no server or build step.
+Full-screen album artwork for whatever is playing at home: Plex, Sonos rooms (including AirPlay to Sonos) and Apple Music. The page is static and runs on GitHub Pages. Sonos and Apple Music need a small optional bridge running on a Mac at home.
 
 **Live:** https://paulhoppe.github.io/plex-now-playing/
 
@@ -9,6 +9,30 @@ Full-screen album artwork for whatever is playing on your Plex server. It's a st
 1. **Sign in with Plex.** This is the standard Plex PIN sign-in. Your token is saved in this browser's `localStorage` only.
 2. The page asks plex.tv for your servers. It then connects to your server's secure `*.plex.direct` address, trying the local address first, then the remote one, then Plex Relay.
 3. Every 3 seconds it polls `/status/sessions` and shows the cover of the track that's playing on a black background.
+
+## Sonos, AirPlay and Apple Music (local bridge)
+
+A web page can't talk to Sonos speakers directly, so [`bridge/server.mjs`](bridge/server.mjs) does it. It's a zero-dependency Node script you run on a Mac at home (the Mac mini is ideal). It reports:
+
+- **Every Sonos room** (grouped rooms show as one), including Apple Music, Spotify and radio playing on Sonos, and **AirPlay from an iPhone or Mac to a Sonos speaker**.
+- **The Music app** on the Mac running the bridge (macOS asks once to allow it to control Music).
+- **High-res covers:** for each track it looks up Apple's artwork (up to 3000px) on the iTunes Search API. This sends the artist and album name to Apple; set `HIRES_ART=0` to turn it off.
+
+Install it on the Mac mini (needs Node 18+; `brew install node`):
+
+```bash
+git clone https://github.com/paulhoppe/plex-now-playing.git ~/plex-now-playing
+~/plex-now-playing/bridge/install.sh
+```
+
+This runs the bridge at login and keeps it running. Then either:
+
+- **Open the bridge directly** (most reliable): `http://<mac-mini>.local:8787/` serves the same page. Or
+- **Keep using GitHub Pages:** open ⚙︎ → *Local bridge* and enter `<mac-mini>.local:8787`, or add `?bridge=<mac-mini>.local:8787` to the URL. Chrome asks once to allow local network access. Safari and Firefox block this, so use the direct address there.
+
+In ⚙︎ → *Show*, pick **auto** (whatever is playing, switching to a new source when the current one stops) or a single room, for a screen that only follows the kitchen, for example. `?room=Kitchen` does the same from the URL.
+
+Not covered: Apple TVs and HomePods (they don't share now-playing info on the local network without pairing), and AirPlay to non-Sonos speakers.
 
 ## No browser chrome
 
@@ -23,7 +47,7 @@ Full-screen album artwork for whatever is playing on your Plex server. It's a st
 | `I` | Always show title & artist |
 | ⚙︎ (top right, on mouse move) | Settings, switch server, sign out |
 
-URL options: `?info=1` always shows the info, `?fill=1` crops the cover to fill the screen, and `?user=all` shows playback from any user (not only you).
+URL options: `?info=1` always shows the info, `?fill=1` crops the cover to fill the screen, `?user=all` shows Plex playback from any user (not only you), `?room=<name>` follows one room, and `?bridge=<host:port>` sets the bridge. URL options aren't saved.
 
 When paused, the art dims. One minute after playback stops, the screen fades to black. The page keeps the screen awake where the browser supports Wake Lock.
 
@@ -35,7 +59,7 @@ When paused, the art dims. One minute after playback stops, the screen fades to 
 ## Local development
 
 ```bash
-python3 -m http.server 8000
+node bridge/server.mjs
 ```
 
-Then open http://localhost:8000.
+Then open http://localhost:8787. (Set `DEBUG=1` for bridge errors.)

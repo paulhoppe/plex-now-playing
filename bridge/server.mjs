@@ -1,0 +1,336 @@
+#!/usr/bin/env node
+/* Plex Now Playing — local bridge.
+ *
+ * Runs on a computer on your home network (e.g. the Mac mini) and reports what's
+ * playing on things a web page can't reach by itself:
+ *   - Sonos rooms (local UPnP on port 1400), including AirPlay to Sonos
+ *   - Apple Music (the Music app) on this Mac
+ * It also serves the display page, so http://<this-mac>.local:8787/ works directly.
+ *
+ * Zero dependencies. Node 18+.
+ *   PORT=8787               port to listen on
+ *   SONOS_HOSTS=ip,ip       skip discovery and use these speakers
+ *   HIRES_ART=0             don't look up high-res covers on the iTunes Search API
+ *   MUSIC_APP=0             don't read the Music app
+ */
+import http from 'node:http';
+import dgram from 'node:dgram';
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const PORT = Number(process.env.PORT || 8787);
+const HIRES = process.env.HIRES_ART !== '0';
+const MUSIC_APP = process.env.MUSIC_APP !== '0' && process.platform === 'darwin';
+const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HOSTNAME = os.hostname().replace(/\.local$/, '');
+
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sha = (s) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 12);
+
+// ---------------------------------------------------------------- state
+/** id -> { id, kind, room, state, title, artist, album, artKey, art: {url?|buf?,type?}, updated } */
+const sources = new Map();
+
+// ---------------------------------------------------------------- helpers
+const decode = (s) => (s || '')
+  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+  .replace(/&apos;/g, "'").replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+const tag = (xml, name) => {
+  const m = xml.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`));
+  return m ? decode(m[1]).trim() : '';
+};
+
+async function fetchWithTimeout(url, opts = {}, ms = 5000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctrl.signal }); } finally { clearTimeout(t); }
+}
+
+// ---------------------------------------------------------------- high-res art (iTunes Search API)
+const hiresCache = new Map(); // key -> url | null
+const norm = (s) => (s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')
+  .replace(/\(.*?\)|\[.*?\]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+
+async function hiresArt(artist, album, title) {
+  if (!HIRES || !artist || !(album || title)) return null;
+  const key = norm(artist) + '|' + norm(album || title);
+  if (hiresCache.has(key)) return hiresCache.get(key);
+  hiresCache.set(key, null); // don't hammer the API while a lookup is in flight
+  try {
+    const entity = album ? 'album' : 'song';
+    const q = new URLSearchParams({ term: `${artist} ${album || title}`, media: 'music', entity, limit: '10' });
+    const res = await fetchWithTimeout(`https://itunes.apple.com/search?${q}`, {}, 6000);
+    if (!res.ok) throw new Error('itunes ' + res.status);
+    const { results = [] } = await res.json();
+    const a = norm(artist);
+    const want = norm(album || title);
+    const hit = results.find((r) => {
+        const ra = norm(r.artistName);
+        const rn = norm(album ? r.collectionName : r.trackName);
+        return (ra.includes(a) || a.includes(ra)) && (rn === want || rn.startsWith(want) || want.startsWith(rn));
+      });
+    const url = hit && hit.artworkUrl100 ? hit.artworkUrl100.replace(/\/\d+x\d+bb\./, '/3000x3000bb.') : null;
+    hiresCache.set(key, url);
+    if (url) log('hi-res art:', artist, '—', album || title);
+    return url;
+  } catch (e) {
+    hiresCache.delete(key);
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- Sonos
+const SOAP = (service, action, body = '') => `<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<s:Body><u:${action} xmlns:u="urn:schemas-upnp-org:service:${service}:1">${body}</u:${action}></s:Body></s:Envelope>`;
+
+async function sonosCall(ip, pathName, service, action, body = '<InstanceID>0</InstanceID>') {
+  const res = await fetchWithTimeout(`http://${ip}:1400${pathName}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/xml; charset="utf-8"',
+      SOAPACTION: `"urn:schemas-upnp-org:service:${service}:1#${action}"`,
+    },
+    body: SOAP(service, action, body),
+  }, 4000);
+  if (!res.ok) throw new Error(`${ip} ${action} ${res.status}`);
+  return res.text();
+}
+
+const knownSpeakers = new Set((process.env.SONOS_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean));
+let coordinators = []; // [{ uuid, ip, room }]
+
+function ssdpDiscover(ms = 3000) {
+  return new Promise((resolve) => {
+    const found = new Set();
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const msg = Buffer.from([
+      'M-SEARCH * HTTP/1.1', 'HOST: 239.255.255.250:1900', 'MAN: "ssdp:discover"', 'MX: 1',
+      'ST: urn:schemas-upnp-org:device:ZonePlayer:1', '', '',
+    ].join('\r\n'));
+    sock.on('message', (buf, rinfo) => { if (/Sonos/i.test(buf.toString())) found.add(rinfo.address); });
+    sock.on('error', () => {});
+    sock.bind(() => {
+      try { sock.setBroadcast(true); } catch {}
+      for (let i = 0; i < 3; i++) setTimeout(() => sock.send(msg, 1900, '239.255.255.250', () => {}), i * 300);
+    });
+    setTimeout(() => { try { sock.close(); } catch {} resolve([...found]); }, ms);
+  });
+}
+
+async function refreshTopology() {
+  if (!process.env.SONOS_HOSTS) for (const ip of await ssdpDiscover()) knownSpeakers.add(ip);
+  for (const ip of knownSpeakers) {
+    try {
+      const xml = decode(await sonosCall(ip, '/ZoneGroupTopology/Control', 'ZoneGroupTopology', 'GetZoneGroupState', ''));
+      const groups = [];
+      for (const g of xml.matchAll(/<ZoneGroup Coordinator="([^"]+)"[^>]*>([\s\S]*?)<\/ZoneGroup>/g)) {
+        const members = [...g[2].matchAll(/<ZoneGroupMember\s[^>]*?UUID="([^"]+)"[^>]*?Location="http:\/\/([\d.]+):1400[^"]*"[^>]*?ZoneName="([^"]+)"([^>]*)>/g)]
+          .map((m) => ({ uuid: m[1], ip: m[2], room: decode(m[3]), invisible: /Invisible="1"/.test(m[4]) }));
+        members.forEach((m) => knownSpeakers.add(m.ip));
+        const coord = members.find((m) => m.uuid === g[1]);
+        if (!coord) continue;
+        const rooms = [...new Set(members.filter((m) => !m.invisible).map((m) => m.room))];
+        groups.push({ uuid: coord.uuid, ip: coord.ip, room: rooms.join(' + ') || coord.room });
+      }
+      if (groups.length) {
+        const before = coordinators.map((c) => c.room).join(', ');
+        coordinators = groups;
+        const after = groups.map((c) => c.room).join(', ');
+        if (before !== after) log('sonos rooms:', after);
+        // drop sources for rooms that are no longer group coordinators
+        for (const id of sources.keys()) if (id.startsWith('sonos:') && !groups.some((g) => 'sonos:' + g.uuid === id)) sources.delete(id);
+        return;
+      }
+    } catch (e) { if (process.env.DEBUG) log("topology", ip, e.message); }
+  }
+}
+
+const SONOS_STATE = { PLAYING: 'playing', TRANSITIONING: 'playing', PAUSED_PLAYBACK: 'paused', STOPPED: 'stopped' };
+
+async function pollSonos(c) {
+  const id = 'sonos:' + c.uuid;
+  try {
+    const [ti, pi] = await Promise.all([
+      sonosCall(c.ip, '/MediaRenderer/AVTransport/Control', 'AVTransport', 'GetTransportInfo'),
+      sonosCall(c.ip, '/MediaRenderer/AVTransport/Control', 'AVTransport', 'GetPositionInfo'),
+    ]);
+    const state = SONOS_STATE[tag(ti, 'CurrentTransportState')] || 'stopped';
+    const meta = tag(pi, 'TrackMetaData'); // DIDL-Lite, already entity-decoded once
+    const uri = tag(pi, 'TrackURI');
+    let title = tag(meta, 'dc:title');
+    let artist = tag(meta, 'dc:creator');
+    let album = tag(meta, 'upnp:album');
+    const stream = tag(meta, 'r:streamContent');
+    // Radio streams put "Artist - Title" in streamContent
+    if (stream && / - /.test(stream) && !/^x-sonos-(htastream|vli)/.test(uri)) {
+      const [a, ...t] = stream.split(' - ');
+      artist = a.trim(); title = t.join(' - ').trim(); album = album || tag(meta, 'dc:title');
+    }
+    if (/^x-rincon:/.test(uri)) return; // grouped member; coordinator reports it
+    const isTv = /^x-sonos-htastream:/.test(uri);
+    const isAirplay = /airplay/i.test(uri);
+    let artPath = tag(meta, 'upnp:albumArtURI');
+    const artUrl = artPath ? (artPath.startsWith('http') ? artPath : `http://${c.ip}:1400${artPath}`) : null;
+
+    const prev = sources.get(id);
+    const artKey = sha([artist, album || title, artUrl].join('|'));
+    const item = {
+      id, kind: 'sonos', room: c.room, state: isTv ? 'stopped' : state,
+      service: isAirplay ? 'AirPlay' : 'Sonos',
+      title, artist, album, artKey,
+      art: prev && prev.artKey === artKey ? prev.art : { url: artUrl },
+      updated: Date.now(),
+    };
+    if (!title && !artUrl) item.state = 'stopped';
+    sources.set(id, item);
+    if (!(prev && prev.artKey === artKey) && item.state !== 'stopped') {
+      hiresArt(artist, album, title).then((u) => {
+        const cur = sources.get(id);
+        if (u && cur && cur.artKey === artKey) cur.art = { url: u, hires: true };
+      });
+    }
+  } catch (e) { if (process.env.DEBUG) log("sonos", c.room, e.message);
+    const prev = sources.get(id);
+    if (prev) prev.state = 'stopped';
+  }
+}
+
+async function sonosLoop() {
+  let last = 0;
+  for (;;) {
+    if (Date.now() - last > 60_000 || !coordinators.length) { await refreshTopology(); last = Date.now(); }
+    await Promise.all(coordinators.map(pollSonos));
+    await sleep(coordinators.length ? 2000 : 10_000);
+  }
+}
+
+// ---------------------------------------------------------------- Apple Music (Music app on this Mac)
+const MUSIC_SCRIPT = `
+if application "Music" is not running then return "stopped"
+tell application "Music"
+  set ps to player state as text
+  if ps is "stopped" then return "stopped"
+  set t to current track
+  set out to ps & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (album of t) & linefeed & (persistent ID of t)
+  return out
+end tell`;
+
+const ART_SCRIPT = (file) => `
+tell application "Music"
+  set t to current track
+  if (count of artworks of t) is 0 then return "none"
+  set d to raw data of artwork 1 of t
+end tell
+set f to open for access (POSIX file "${file}") with write permission
+set eof f to 0
+write d to f
+close access f
+return "ok"`;
+
+const osa = (script) => new Promise((resolve, reject) =>
+  execFile('osascript', ['-e', script], { timeout: 8000 }, (err, out) => (err ? reject(err) : resolve(out.trim()))));
+
+let musicWarned = false;
+async function pollMusic() {
+  const id = 'music:' + HOSTNAME;
+  try {
+    const out = await osa(MUSIC_SCRIPT);
+    if (out === 'stopped') { sources.delete(id); return; }
+    const [st, title, artist, album, pid] = out.split('\n');
+    const state = st === 'playing' ? 'playing' : 'paused';
+    const prev = sources.get(id);
+    const artKey = sha(pid + album);
+    const item = {
+      id, kind: 'music', room: `${HOSTNAME} (Music)`, service: 'Apple Music', state, title, artist, album, artKey,
+      art: prev && prev.artKey === artKey ? prev.art : null, updated: Date.now(),
+    };
+    sources.set(id, item);
+    if (!(prev && prev.artKey === artKey)) {
+      const file = path.join(os.tmpdir(), `pnp-music-art-${process.pid}`);
+      osa(ART_SCRIPT(file)).then((r) => {
+        const cur = sources.get(id);
+        if (r === 'ok' && cur && cur.artKey === artKey && !(cur.art && cur.art.hires)) {
+          const buf = fs.readFileSync(file);
+          cur.art = { buf, type: buf[0] === 0x89 ? 'image/png' : 'image/jpeg' };
+        }
+      }).catch(() => {});
+      hiresArt(artist, album, title).then((u) => {
+        const cur = sources.get(id);
+        if (u && cur && cur.artKey === artKey) cur.art = { url: u, hires: true };
+      });
+    }
+  } catch (e) {
+    if (!musicWarned) { musicWarned = true; log('Music app not readable (allow Automation access for Terminal/node in System Settings → Privacy):', e.message.split('\n')[0]); }
+    sources.delete(id);
+  }
+}
+
+async function musicLoop() {
+  for (;;) { await pollMusic(); await sleep(2000); }
+}
+
+// ---------------------------------------------------------------- HTTP
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json', '.svg': 'image/svg+xml' };
+const STATIC = new Set(['/index.html', '/app.js', '/style.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png']);
+
+function cors(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  // Chrome Private/Local Network Access preflight from https pages (e.g. GitHub Pages)
+  if (req.headers['access-control-request-private-network']) res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  if (req.headers['access-control-request-local-network']) res.setHeader('Access-Control-Allow-Local-Network', 'true');
+}
+
+const publicItem = (s) => ({
+  id: s.id, kind: s.kind, room: s.room, service: s.service, state: s.state,
+  title: s.title, artist: s.artist, album: s.album,
+  art: s.art && (s.art.url || s.art.buf) ? `/api/art?id=${encodeURIComponent(s.id)}&v=${s.artKey}${s.art.hires ? 'h' : ''}` : null,
+  updated: s.updated,
+});
+
+async function serveArt(req, res, id) {
+  const s = sources.get(id);
+  const art = s && s.art;
+  if (!art) { res.writeHead(404); return res.end(); }
+  if (art.buf) {
+    res.writeHead(200, { 'Content-Type': art.type, 'Cache-Control': 'public, max-age=86400' });
+    return res.end(art.buf);
+  }
+  try {
+    const up = await fetchWithTimeout(art.url, {}, 10000);
+    if (!up.ok) throw new Error(String(up.status));
+    const buf = Buffer.from(await up.arrayBuffer());
+    res.writeHead(200, { 'Content-Type': up.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400' });
+    res.end(buf);
+  } catch {
+    res.writeHead(502); res.end();
+  }
+}
+
+http.createServer(async (req, res) => {
+  cors(req, res);
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  const u = new URL(req.url, 'http://x');
+  if (u.pathname === '/api/now') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ bridge: HOSTNAME, sources: [...sources.values()].map(publicItem) }));
+  }
+  if (u.pathname === '/api/art') return serveArt(req, res, u.searchParams.get('id'));
+  const p = u.pathname === '/' ? '/index.html' : u.pathname;
+  if (STATIC.has(p)) {
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    return fs.createReadStream(path.join(WEB_ROOT, p)).pipe(res);
+  }
+  res.writeHead(404); res.end();
+}).listen(PORT, () => {
+  log(`bridge on http://${HOSTNAME}.local:${PORT}/  (api: /api/now)`);
+  sonosLoop();
+  if (MUSIC_APP) musicLoop();
+});
