@@ -15,15 +15,23 @@ Full-screen album artwork for whatever is playing at home: Plex, Sonos rooms (in
 A web page can't talk to Sonos speakers directly, so [`bridge/server.mjs`](bridge/server.mjs) does it. It's a zero-dependency Node script you run on a Mac at home (the Mac mini is ideal). It reports:
 
 - **Every Sonos room** (grouped rooms show as one), including Apple Music, Spotify and radio playing on Sonos, and **AirPlay from an iPhone or Mac to a Sonos speaker**.
-- **The Music app** on the Mac running the bridge (macOS asks once to allow it to control Music).
+- **The Music app** on the Mac running the bridge, on macOS 10.15 or later (macOS asks once to allow it to control Music).
 - **High-res covers:** for each track it looks up Apple's artwork (up to 3000px) on the iTunes Search API. This sends the artist and album name to Apple; set `HIRES_ART=0` to turn it off.
 
-Install it on the Mac mini (needs Node 18+; `brew install node`):
+Install it on the Mac mini (needs Node 16+; `brew install node`, or set `NODE=/path/to/node`). `PEERS` pulls in the Music app from the computer you actually play on:
 
 ```bash
 git clone https://github.com/paulhoppe/plex-now-playing.git ~/plex-now-playing
-~/plex-now-playing/bridge/install.sh
+PEERS=pauls-macbook-pro.local ~/plex-now-playing/bridge/install.sh
 ```
+
+On the MacBook, install a Music-only bridge from this repo:
+
+```bash
+SONOS=0 ./bridge/install.sh
+```
+
+The page only needs the Mac mini's address; the Mac mini relays what the MacBook reports, and drops it while the MacBook is asleep or away.
 
 This runs the bridge at login and keeps it running. Then either:
 
@@ -31,6 +39,8 @@ This runs the bridge at login and keeps it running. Then either:
 - **Keep using GitHub Pages:** open ⚙︎ → *Local bridge* and enter `<mac-mini>.local:8787`, or add `?bridge=<mac-mini>.local:8787` to the URL. Chrome asks once to allow local network access. Safari and Firefox block this, so use the direct address there.
 
 In ⚙︎ → *Show*, pick **auto** (whatever is playing, switching to a new source when the current one stops) or a single room, for a screen that only follows the kitchen, for example. `?room=Kitchen` does the same from the URL.
+
+**Apple Music on an iPhone:** iOS doesn't share what's playing with other devices, so the phone itself can't be read. It shows up when the phone plays *through* Sonos: AirPlay to a Sonos speaker, or the Sonos app.
 
 Not covered: Apple TVs and HomePods (they don't share now-playing info on the local network without pairing), and AirPlay to non-Sonos speakers.
 

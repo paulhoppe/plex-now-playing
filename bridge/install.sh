@@ -3,6 +3,10 @@
 # Run it on the Mac that should host the bridge (e.g. the Mac mini), from this repo:
 #   ./bridge/install.sh            install / update
 #   ./bridge/install.sh uninstall  remove
+# Settings are passed through as environment variables, e.g.
+#   PEERS=pauls-macbook-pro.local ./bridge/install.sh     (Mac mini: Sonos + the MacBook's Music app)
+#   SONOS=0 ./bridge/install.sh                           (MacBook: Music app only)
+# Supported: PORT SONOS MUSIC_APP HIRES_ART PEERS
 set -euo pipefail
 
 LABEL=org.paulhoppe.nowplaying-bridge
@@ -17,11 +21,17 @@ if [[ "${1:-}" == "uninstall" ]]; then
   exit 0
 fi
 
-NODE="$(command -v node || true)"
+NODE="${NODE:-$(command -v node || true)}"
 if [[ -z "$NODE" ]]; then
-  echo "Node.js 18+ is required. Install it with: brew install node" >&2
+  echo "Node.js 16+ is required (brew install node, or set NODE=/path/to/node)" >&2
   exit 1
 fi
+
+ENVXML=""
+for k in PORT SONOS MUSIC_APP HIRES_ART PEERS; do
+  v="${(P)k:-}"
+  [[ -n "$v" ]] && ENVXML+="    <key>$k</key><string>$v</string>"$'\n'
+done
 
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" <<EOF
@@ -33,6 +43,9 @@ cat > "$PLIST" <<EOF
   <key>ProgramArguments</key>
   <array><string>$NODE</string><string>$REPO/bridge/server.mjs</string></array>
   <key>WorkingDirectory</key><string>$REPO</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+$ENVXML  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$LOG</string>
@@ -42,6 +55,6 @@ cat > "$PLIST" <<EOF
 EOF
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "Bridge running: http://$(scutil --get LocalHostName).local:8787/"
+launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || launchctl load -w "$PLIST"
+echo "Bridge running: http://$(scutil --get LocalHostName).local:${PORT:-8787}/"
 echo "Log: $LOG"

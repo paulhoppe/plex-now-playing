@@ -7,13 +7,16 @@
  *   - Apple Music (the Music app) on this Mac
  * It also serves the display page, so http://<this-mac>.local:8787/ works directly.
  *
- * Zero dependencies. Node 18+.
+ * Zero dependencies. Node 16+ (Node 16 is the last that runs on macOS 10.13).
  *   PORT=8787               port to listen on
  *   SONOS_HOSTS=ip,ip       skip discovery and use these speakers
  *   HIRES_ART=0             don't look up high-res covers on the iTunes Search API
  *   MUSIC_APP=0             don't read the Music app
+ *   SONOS=0                 don't look for Sonos (e.g. a MacBook bridge that only reads Music)
+ *   PEERS=host[:port],...   merge in other bridges' sources (e.g. a MacBook's Music app)
  */
 import http from 'node:http';
+import https from 'node:https';
 import dgram from 'node:dgram';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -24,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PORT || 8787);
 const HIRES = process.env.HIRES_ART !== '0';
-const MUSIC_APP = process.env.MUSIC_APP !== '0' && process.platform === 'darwin';
+const MUSIC_APP = process.env.MUSIC_APP !== '0' && process.platform === 'darwin' && parseInt(os.release(), 10) >= 19; // Music app: macOS 10.15+
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOSTNAME = os.hostname().replace(/\.local$/, '');
 
@@ -45,10 +48,40 @@ const tag = (xml, name) => {
   return m ? decode(m[1]).trim() : '';
 };
 
-async function fetchWithTimeout(url, opts = {}, ms = 5000) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), ms);
-  try { return await fetch(url, { ...opts, signal: ctrl.signal }); } finally { clearTimeout(t); }
+// Minimal fetch-alike on node:http/https, so the bridge also runs on Node 16
+// (the last Node that supports macOS 10.13, which has no global fetch).
+function fetchWithTimeout(url, opts = {}, ms = 5000, redirects = 3) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? https : http;
+    const headers = { ...(opts.headers || {}) };
+    // Sonos doesn't accept chunked request bodies, so always send a length.
+    if (opts.body != null) headers['Content-Length'] = Buffer.byteLength(opts.body);
+    const req = lib.request(u, { method: opts.method || 'GET', headers, timeout: ms }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
+        res.resume();
+        return resolve(fetchWithTimeout(new URL(res.headers.location, u).toString(), opts, ms, redirects - 1));
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode,
+          headers: { get: (k) => res.headers[k.toLowerCase()] || null },
+          buffer: async () => buf,
+          text: async () => buf.toString('utf8'),
+          json: async () => JSON.parse(buf.toString('utf8')),
+        });
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    if (opts.body) req.write(opts.body);
+    req.end();
+  });
 }
 
 // ---------------------------------------------------------------- high-res art (iTunes Search API)
@@ -266,13 +299,46 @@ async function pollMusic() {
       });
     }
   } catch (e) {
-    if (!musicWarned) { musicWarned = true; log('Music app not readable (allow Automation access for Terminal/node in System Settings → Privacy):', e.message.split('\n')[0]); }
+    if (!musicWarned) { musicWarned = true; log(`Music not readable (allow Automation access in System Settings → Privacy):`, e.message.split('\n')[0]); }
     sources.delete(id);
   }
 }
 
 async function musicLoop() {
   for (;;) { await pollMusic(); await sleep(2000); }
+}
+
+// ---------------------------------------------------------------- peers (other bridges)
+// e.g. the Mac mini bridge (Sonos) pulls in the Music app from a MacBook bridge, so the
+// page only needs one bridge address.
+const PEERS = (process.env.PEERS || '').split(',').map((s) => s.trim()).filter(Boolean)
+  .map((s) => (/^https?:\/\//.test(s) ? s : 'http://' + s).replace(/\/+$/, ''))
+  .map((s) => (/:\d+$/.test(s) ? s : s + ':8787'));
+
+async function peerLoop(base) {
+  let down = false;
+  for (;;) {
+    const mine = new Set();
+    try {
+      const r = await fetchWithTimeout(base + '/api/now', {}, 4000);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      for (const s of data.sources || []) {
+        if (s.via) continue; // only the peer's own sources, never what it got from others
+        const artKey = s.art ? (new URL(s.art, base).searchParams.get('v') || s.art) : '';
+        sources.set(s.id, {
+          ...s, via: base, artKey,
+          art: s.art ? { url: base + s.art, hires: artKey.endsWith('h') } : null,
+        });
+        mine.add(s.id);
+      }
+      if (down) { down = false; log('peer back:', base); }
+    } catch (e) {
+      if (!down) { down = true; log('peer unreachable:', base, e.message); }
+    }
+    for (const [id, s] of sources) if (s.via === base && !mine.has(id)) sources.delete(id);
+    await sleep(2000);
+  }
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -291,8 +357,10 @@ function cors(req, res) {
 const publicItem = (s) => ({
   id: s.id, kind: s.kind, room: s.room, service: s.service, state: s.state,
   title: s.title, artist: s.artist, album: s.album,
-  art: s.art && (s.art.url || s.art.buf) ? `/api/art?id=${encodeURIComponent(s.id)}&v=${s.artKey}${s.art.hires ? 'h' : ''}` : null,
+  art: s.art && (s.art.url || s.art.buf)
+    ? `/api/art?id=${encodeURIComponent(s.id)}&v=${s.artKey}${s.art.hires && !s.via ? 'h' : ''}` : null,
   updated: s.updated,
+  via: s.via ? s.via.replace(/^https?:\/\//, '') : undefined,
 });
 
 async function serveArt(req, res, id) {
@@ -306,7 +374,7 @@ async function serveArt(req, res, id) {
   try {
     const up = await fetchWithTimeout(art.url, {}, 10000);
     if (!up.ok) throw new Error(String(up.status));
-    const buf = Buffer.from(await up.arrayBuffer());
+    const buf = await up.buffer();
     res.writeHead(200, { 'Content-Type': up.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400' });
     res.end(buf);
   } catch {
@@ -331,6 +399,7 @@ http.createServer(async (req, res) => {
   res.writeHead(404); res.end();
 }).listen(PORT, () => {
   log(`bridge on http://${HOSTNAME}.local:${PORT}/  (api: /api/now)`);
-  sonosLoop();
+  if (process.env.SONOS !== '0') sonosLoop();
   if (MUSIC_APP) musicLoop();
+  for (const p of PEERS) { log('peer:', p); peerLoop(p); }
 });
