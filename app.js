@@ -463,6 +463,7 @@
         trackKey: s.id + ':' + [s.artist, s.title].join('|'),
         art: s.art ? { key: s.art, url: bridge.base + s.art, blob: true } : null,
         artPending: !!s.artPending,
+        startedAt: s.startedAgo != null ? Date.now() - s.startedAgo : undefined,
       }));
     } catch (e) {
       bridge.ok = false;
@@ -479,15 +480,31 @@
   let stoppedAt = 0;
   let shownTrack = null;
 
+  // When each source started playing, as seen by this page (the bridge reports its own,
+  // which also covers sources that were already playing when the page loaded).
+  const PLAY_GAP_MS = 8000;
+  const playSeen = new Map(); // id -> { since, lastSeen }
+  function startedAt(c) {
+    const now = Date.now();
+    let p = playSeen.get(c.id);
+    if (!p || now - p.lastSeen > PLAY_GAP_MS) p = { since: now, lastSeen: now };
+    p.lastSeen = now;
+    if (c.startedAt != null) p.since = c.startedAt;
+    playSeen.set(c.id, p);
+    return p.since;
+  }
+
   function choose(cands) {
     if (settings.room !== 'auto') {
       const want = settings.room.toLowerCase();
       cands = cands.filter((c) => c.id === settings.room || (c.room || '').toLowerCase() === want);
     }
+    // Follow whatever was started most recently; a track change doesn't count as a start.
+    const playing = cands.filter((c) => c.state === 'playing')
+      .map((c) => ({ c, t: startedAt(c) + (c.id === current ? 1 : 0) })) // ties: stay put
+      .sort((a, b) => b.t - a.t);
+    if (playing.length) return playing[0].c;
     const cur = cands.find((c) => c.id === current);
-    if (cur && cur.state === 'playing') return cur;
-    const playing = cands.filter((c) => c.state === 'playing');
-    if (playing.length) return playing[0];
     if (cur) return cur;                    // paused: keep showing it (dimmed)
     if (settings.room !== 'auto') return cands[0] || null;
     return null;

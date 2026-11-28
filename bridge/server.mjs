@@ -413,7 +413,7 @@ async function peerLoop(base) {
       if (!down) { down = true; log('peer unreachable:', base, e.message); }
     }
     for (const [id, s] of sources) if (s.via === base && !mine.has(id)) sources.delete(id);
-    await sleep(2000);
+    await sleep(1000);
   }
 }
 
@@ -430,6 +430,27 @@ function cors(req, res) {
   if (req.headers['access-control-request-local-network']) res.setHeader('Access-Control-Allow-Local-Network', 'true');
 }
 
+// When each source started playing, so the page can follow whatever was started most
+// recently (e.g. AirPlay started while Sonos keeps playing). A short pause or a blip in
+// the Apple TV's state doesn't count as a new start.
+const PLAY_GAP_MS = 8000;
+const playing = new Map(); // id -> { since, lastSeen }
+function trackStarts() {
+  const now = Date.now();
+  for (const s of sources.values()) {
+    if (s.state !== 'playing') continue;
+    const p = playing.get(s.id);
+    if (p && now - p.lastSeen < PLAY_GAP_MS) p.lastSeen = now;
+    else playing.set(s.id, { since: now, lastSeen: now });
+  }
+  for (const [id, p] of playing) if (now - p.lastSeen > 60_000) playing.delete(id);
+}
+setInterval(trackStarts, 500);
+const startedAgo = (s) => {
+  const p = s.state === 'playing' && playing.get(s.id);
+  return p ? Date.now() - p.since : undefined;
+};
+
 const HIRES_WAIT_MS = 1500;
 const artWaiting = (s) => !!(s.art && s.art.waitUntil && s.art.waitUntil > Date.now());
 const publicItem = (s) => ({
@@ -440,6 +461,7 @@ const publicItem = (s) => ({
   art: !artWaiting(s) && s.art && (s.art.url || s.art.buf)
     ? `/api/art?id=${encodeURIComponent(s.id)}&v=${s.via ? s.artKey : `${s.artKey}-${s.art.hires ? 'h' : s.art.buf ? 'b' + s.art.buf.length : 'u'}`}` : null,
   updated: s.updated,
+  startedAgo: startedAgo(s), // ms since it started playing (bridge clock independent)
   via: s.via ? s.via.replace(/^https?:\/\//, '') : undefined,
 });
 
