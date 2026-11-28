@@ -155,6 +155,8 @@
   // "local network access" (the browser asks once). Images go through fetch → blob
   // for the same reason.
   const bridge = { base: '', ok: false, lastError: '' };
+  // Tried automatically when no bridge is set (Settings → Local bridge overrides it).
+  const DEFAULT_BRIDGE = 'http://pauls-mac-mini.local:8787';
 
   function bridgeFetch(path, opts = {}) {
     const sameOrigin = bridge.base === location.origin;
@@ -169,7 +171,7 @@
         if (r.ok && (await r.json()).sources) return location.origin;
       } catch {}
     }
-    return settings.bridgeUrl || '';
+    return settings.bridgeUrl || DEFAULT_BRIDGE;
   }
 
   // ---------- UI: panel ----------
@@ -485,13 +487,15 @@
     if (!item) {
       if (!stoppedAt) stoppedAt = Date.now();
       document.body.classList.add('paused');
-      if (Date.now() - stoppedAt > IDLE_CLEAR_MS) {
+      if (!shownTrack || Date.now() - stoppedAt > IDLE_CLEAR_MS) {
         showArt(null); setMeta(null); shownTrack = null; current = null;
         document.title = PRODUCT;
+        document.body.classList.add('idle');
       }
       return;
     }
     stoppedAt = 0;
+    document.body.classList.remove('idle');
     current = item.id;
     document.body.classList.toggle('paused', item.state === 'paused');
     if (item.trackKey !== shownTrack) {
@@ -622,9 +626,11 @@
         if (!bridge.ok) throw e;
         console.warn('Plex unavailable, continuing with bridge only:', e);
       }
-    } else if (!(settings.skipPlex && bridge.base)) {
+    } else if (!bridge.ok && !(settings.skipPlex && bridge.base)) {
+      // No Plex and no reachable bridge: nothing to show yet, so ask.
       return showSignIn();
     }
+    // With a working bridge, start straight away; Plex sign-in stays in ⚙︎ Settings.
 
     hidePanel();
     startPolling();

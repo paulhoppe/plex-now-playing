@@ -27,6 +27,20 @@ body.idle-cursor, body.idle-cursor * { cursor: none !important; }
 body.paused .art { filter: brightness(0.55) grayscale(0.3); }
 body.mode-fill .art { width: 100vw; height: 100vh; }
 
+#idle {
+  position: absolute;
+  top: 50%; left: 0; right: 0;
+  transform: translateY(-50%);
+  text-align: center;
+  font-size: clamp(16px, 2.2vw, 24px);
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.3);
+  opacity: 0;
+  transition: opacity 1s ease;
+  pointer-events: none;
+}
+body.idle #idle { opacity: 1; }
+
 #meta {
   position: absolute;
   left: 0; right: 0; bottom: 0;
