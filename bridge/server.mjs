@@ -14,6 +14,8 @@
  *   MUSIC_APP=0             don't read the Music app
  *   SONOS=0                 don't look for Sonos (e.g. a MacBook bridge that only reads Music)
  *   PEERS=host[:port],...   merge in other bridges' sources (e.g. a MacBook's Music app)
+ *   APPLETV=host,...        Apple TVs to read (needs Python with pyatv; see bridge/appletv.py)
+ *   PYTHON=/path/to/python3 Python that has pyatv installed (default: python3)
  */
 import http from 'node:http';
 import https from 'node:https';
@@ -22,7 +24,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PORT || 8787);
@@ -308,6 +310,48 @@ async function musicLoop() {
   for (;;) { await pollMusic(); await sleep(2000); }
 }
 
+// ---------------------------------------------------------------- Apple TV (via bridge/appletv.py + pyatv)
+const APPLETV = (process.env.APPLETV || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+function appleTvLoop() {
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'appletv.py');
+  const py = process.env.PYTHON || 'python3';
+  const child = spawn(py, [script, ...APPLETV], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const mine = new Set();
+  let buf = '';
+  child.stdout.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      let m; try { m = JSON.parse(line); } catch { continue; }
+      mine.add(m.id);
+      const prev = sources.get(m.id);
+      const artKey = sha([m.artist, m.album || m.title, m.art].join('|'));
+      const same = prev && prev.artKey === artKey;
+      let art = same ? prev.art : null;
+      if (!same && m.art) { try { const b = fs.readFileSync(m.art); art = { buf: b, type: b[0] === 0x89 ? 'image/png' : 'image/jpeg' }; } catch {} }
+      sources.set(m.id, {
+        id: m.id, kind: 'appletv', room: m.name, service: 'Apple TV', state: m.state,
+        title: m.title, artist: m.artist, album: m.album, artKey, art, updated: Date.now(),
+      });
+      if (!same && m.state !== 'stopped') {
+        hiresArt(m.artist, m.album, m.title).then((u) => {
+          const cur = sources.get(m.id);
+          if (u && cur && cur.artKey === artKey) cur.art = { url: u, hires: true };
+        });
+      }
+    }
+  });
+  child.stderr.on('data', (d) => { if (process.env.DEBUG) log('appletv:', String(d).trim()); });
+  child.on('error', (e) => log('appletv reader failed to start:', e.message));
+  child.on('exit', (code) => {
+    for (const id of mine) sources.delete(id);
+    log(`appletv reader exited (${code}); restarting in 15s`);
+    setTimeout(appleTvLoop, 15000);
+  });
+}
+
 // ---------------------------------------------------------------- peers (other bridges)
 // e.g. the Mac mini bridge (Sonos) pulls in the Music app from a MacBook bridge, so the
 // page only needs one bridge address.
@@ -402,4 +446,5 @@ http.createServer(async (req, res) => {
   if (process.env.SONOS !== '0') sonosLoop();
   if (MUSIC_APP) musicLoop();
   for (const p of PEERS) { log('peer:', p); peerLoop(p); }
+  if (APPLETV.length) { log('apple tv:', APPLETV.join(', ')); appleTvLoop(); }
 });

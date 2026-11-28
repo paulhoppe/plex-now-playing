@@ -6,7 +6,7 @@
 # Settings are passed through as environment variables, e.g.
 #   PEERS=pauls-macbook-pro.local ./bridge/install.sh     (Mac mini: Sonos + the MacBook's Music app)
 #   SONOS=0 ./bridge/install.sh                           (MacBook: Music app only)
-# Supported: PORT SONOS MUSIC_APP HIRES_ART PEERS
+# Supported: PORT SONOS MUSIC_APP HIRES_ART PEERS APPLETV PYTHON
 set -euo pipefail
 
 LABEL=org.paulhoppe.nowplaying-bridge
@@ -28,7 +28,7 @@ if [[ -z "$NODE" ]]; then
 fi
 
 ENVXML=""
-for k in PORT SONOS MUSIC_APP HIRES_ART PEERS; do
+for k in PORT SONOS MUSIC_APP HIRES_ART PEERS APPLETV PYTHON; do
   v="${(P)k:-}"
   [[ -n "$v" ]] && ENVXML+="    <key>$k</key><string>$v</string>"$'\n'
 done

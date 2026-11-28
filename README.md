@@ -15,6 +15,7 @@ Full-screen album artwork for whatever is playing at home: Plex, Sonos rooms (in
 A web page can't talk to Sonos speakers directly, so [`bridge/server.mjs`](bridge/server.mjs) does it. It's a zero-dependency Node script you run on a Mac at home (the Mac mini is ideal). It reports:
 
 - **Every Sonos room** (grouped rooms show as one), including Apple Music, Spotify and radio playing on Sonos, and **AirPlay from an iPhone or Mac to a Sonos speaker**.
+- **Apple TVs** listed in `APPLETV` (via [pyatv](https://pyatv.dev), see [`bridge/appletv.py`](bridge/appletv.py)). An older Apple TV 3 used as an AirPlay receiver (like the Hi-Fi Streamer) needs no pairing. Set `PYTHON` to a Python that has `pyatv` installed.
 - **The Music app** on the Mac running the bridge, on macOS 10.15 or later (macOS asks once to allow it to control Music).
 - **High-res covers:** for each track it looks up Apple's artwork (up to 3000px) on the iTunes Search API. This sends the artist and album name to Apple; set `HIRES_ART=0` to turn it off.
 
@@ -22,7 +23,7 @@ Install it on the Mac mini (needs Node 16+; `brew install node`, or set `NODE=/p
 
 ```bash
 git clone https://github.com/paulhoppe/plex-now-playing.git ~/plex-now-playing
-PEERS=pauls-macbook-pro.local ~/plex-now-playing/bridge/install.sh
+PEERS=pauls-macbook-pro.local APPLETV=Hi-Fi-Streamer-Optical-1.local PYTHON=~/.local/pyatv/bin/python ~/plex-now-playing/bridge/install.sh
 ```
 
 On the MacBook, install a Music-only bridge from this repo:
@@ -42,7 +43,7 @@ In ⚙︎ → *Show*, pick **auto** (whatever is playing, switching to a new sou
 
 **Apple Music on an iPhone:** iOS doesn't share what's playing with other devices, so the phone itself can't be read. It shows up when the phone plays *through* Sonos: AirPlay to a Sonos speaker, or the Sonos app.
 
-Not covered: Apple TVs and HomePods (they don't share now-playing info on the local network without pairing), and AirPlay to non-Sonos speakers.
+Not covered: newer Apple TVs and HomePods (they need pairing first), and AirPlay to other speakers.
 
 ## No browser chrome
 
