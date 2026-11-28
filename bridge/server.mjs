@@ -245,7 +245,9 @@ async function pollSonos(c) {
       id, kind: 'sonos', room: c.room, state: isTv ? 'stopped' : state,
       service: isAirplay ? 'AirPlay' : 'Sonos',
       title, artist, album, artKey,
-      art: prev && prev.artKey === artKey ? prev.art : { url: artUrl },
+      // On a new track, give the hi-res lookup a moment before showing Sonos's own (smaller)
+      // cover, so the picture changes once instead of twice.
+      art: prev && prev.artKey === artKey ? prev.art : { url: artUrl, waitUntil: Date.now() + HIRES_WAIT_MS },
       updated: Date.now(),
     };
     if (!title && !artUrl) item.state = 'stopped';
@@ -253,7 +255,7 @@ async function pollSonos(c) {
     if (!(prev && prev.artKey === artKey) && item.state !== 'stopped') {
       hiresArt(artist, album, title).then((u) => {
         const cur = sources.get(id);
-        if (u && cur && cur.artKey === artKey) cur.art = { url: u, hires: true };
+        if (cur && cur.artKey === artKey) cur.art = u ? { url: u, hires: true } : { url: cur.art.url };
       });
     }
   } catch (e) { if (process.env.DEBUG) log("sonos", c.room, e.message);
@@ -267,7 +269,7 @@ async function sonosLoop() {
   for (;;) {
     if (Date.now() - last > 60_000 || !coordinators.length) { await refreshTopology(); last = Date.now(); }
     await Promise.all(coordinators.map(pollSonos));
-    await sleep(coordinators.length ? 2000 : 10_000);
+    await sleep(coordinators.length ? 1000 : 10_000);
   }
 }
 
@@ -428,11 +430,14 @@ function cors(req, res) {
   if (req.headers['access-control-request-local-network']) res.setHeader('Access-Control-Allow-Local-Network', 'true');
 }
 
+const HIRES_WAIT_MS = 1500;
+const artWaiting = (s) => !!(s.art && s.art.waitUntil && s.art.waitUntil > Date.now());
 const publicItem = (s) => ({
   id: s.id, kind: s.kind, room: s.room, service: s.service, state: s.state,
   title: s.title, artist: s.artist, album: s.album,
   // v changes whenever the image does (track change, late Apple TV art, hi-res swap)
-  art: s.art && (s.art.url || s.art.buf)
+  artPending: artWaiting(s) || undefined, // the page keeps the old cover a moment longer
+  art: !artWaiting(s) && s.art && (s.art.url || s.art.buf)
     ? `/api/art?id=${encodeURIComponent(s.id)}&v=${s.via ? s.artKey : `${s.artKey}-${s.art.hires ? 'h' : s.art.buf ? 'b' + s.art.buf.length : 'u'}`}` : null,
   updated: s.updated,
   via: s.via ? s.via.replace(/^https?:\/\//, '') : undefined,

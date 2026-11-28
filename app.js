@@ -462,6 +462,7 @@
         album: s.album,
         trackKey: s.id + ':' + [s.artist, s.title].join('|'),
         art: s.art ? { key: s.art, url: bridge.base + s.art, blob: true } : null,
+        artPending: !!s.artPending,
       }));
     } catch (e) {
       bridge.ok = false;
@@ -513,7 +514,7 @@
       document.title = `${item.title || item.room} — ${PRODUCT}`;
     }
     setMeta(item);
-    showArt(item.art);
+    if (!item.artPending) showArt(item.art);
     updateMetaVisibility();
   }
 
