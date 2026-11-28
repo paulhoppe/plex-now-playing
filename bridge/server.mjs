@@ -111,6 +111,10 @@ async function itunesSearch(term, entity) {
 // strings, album names that don't match the store), so try several searches:
 // album by artist, song by artist, then the same with just the first artist.
 async function hiresArt(artist, album, title) {
+  const placeholder = (x) => /^unknown( artist| album| title)?$/i.test((x || '').trim());
+  if (placeholder(artist)) artist = '';
+  if (placeholder(album)) album = '';
+  if (placeholder(title)) title = '';
   if (!HIRES || !artist || !(album || title)) return null;
   const key = [norm(artist), norm(album), norm(title)].join('|');
   if (hiresCache.has(key)) return hiresCache.get(key);

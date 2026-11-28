@@ -37,8 +37,13 @@ def emit(obj):
     sys.stdout.flush()
 
 
+PLACEHOLDERS = {"unknown artist", "unknown album", "unknown title", "unknown"}
+
+
 def clean(s):
-    return (s or "").replace("\x00", "").strip()
+    s = (s or "").replace("\x00", "").strip()
+    # AirPlay starts with placeholder text until the real metadata arrives
+    return "" if s.lower() in PLACEHOLDERS else s
 
 
 def resolve(host):
