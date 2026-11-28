@@ -11,7 +11,7 @@
   'use strict';
 
   const PRODUCT = 'Plex Now Playing';
-  const POLL_MS = 3000;
+  const POLL_MS = 1500;
   const ART_SIZE = 1600;
   const IDLE_CLEAR_MS = 60_000; // fade to black this long after playback stops
   const META_FLASH_MS = 8000;   // show title/artist this long after a track change

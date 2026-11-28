@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PORT || 8787);
 const HIRES = process.env.HIRES_ART !== '0';
+const HIRES_PX = Number(process.env.HIRES_PX || 2000); // Apple serves up to 3000
 const MUSIC_APP = process.env.MUSIC_APP !== '0' && process.platform === 'darwin' && parseInt(os.release(), 10) >= 19; // Music app: macOS 10.15+
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOSTNAME = os.hostname().replace(/\.local$/, '');
@@ -91,28 +92,49 @@ const hiresCache = new Map(); // key -> url | null
 const norm = (s) => (s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')
   .replace(/\(.*?\)|\[.*?\]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 
+const firstArtist = (a) => (a || '').split(/\s*(?:,|&|\bfeat\.?|\bft\.?|\bwith\b|\bx\b|\/)\s*/i)[0].trim();
+const namesMatch = (x, y) => x && y && (x === y || x.startsWith(y) || y.startsWith(x));
+const artistsMatch = (mine, theirs) => {
+  const a = norm(mine); const b = norm(theirs);
+  const fa = norm(firstArtist(mine)); const fb = norm(firstArtist(theirs));
+  return a.includes(b) || b.includes(a) || (fa && fa === fb);
+};
+
+async function itunesSearch(term, entity) {
+  const q = new URLSearchParams({ term, media: 'music', entity, limit: '15' });
+  const res = await fetchWithTimeout(`https://itunes.apple.com/search?${q}`, {}, 6000);
+  if (!res.ok) throw new Error('itunes ' + res.status);
+  return (await res.json()).results || [];
+}
+
+// Find Apple's artwork for a track. AirPlay metadata is often a bit off (multi-artist
+// strings, album names that don't match the store), so try several searches:
+// album by artist, song by artist, then the same with just the first artist.
 async function hiresArt(artist, album, title) {
   if (!HIRES || !artist || !(album || title)) return null;
-  const key = norm(artist) + '|' + norm(album || title);
+  const key = [norm(artist), norm(album), norm(title)].join('|');
   if (hiresCache.has(key)) return hiresCache.get(key);
   hiresCache.set(key, null); // don't hammer the API while a lookup is in flight
+  const tries = [];
+  const artists = [...new Set([artist, firstArtist(artist)].filter(Boolean))];
+  for (const a of artists) {
+    if (album) tries.push({ term: `${a} ${album}`, entity: 'album', field: 'collectionName', want: album });
+    if (title) tries.push({ term: `${a} ${title}`, entity: 'song', field: 'trackName', want: title });
+  }
   try {
-    const entity = album ? 'album' : 'song';
-    const q = new URLSearchParams({ term: `${artist} ${album || title}`, media: 'music', entity, limit: '10' });
-    const res = await fetchWithTimeout(`https://itunes.apple.com/search?${q}`, {}, 6000);
-    if (!res.ok) throw new Error('itunes ' + res.status);
-    const { results = [] } = await res.json();
-    const a = norm(artist);
-    const want = norm(album || title);
-    const hit = results.find((r) => {
-        const ra = norm(r.artistName);
-        const rn = norm(album ? r.collectionName : r.trackName);
-        return (ra.includes(a) || a.includes(ra)) && (rn === want || rn.startsWith(want) || want.startsWith(rn));
-      });
-    const url = hit && hit.artworkUrl100 ? hit.artworkUrl100.replace(/\/\d+x\d+bb\./, '/3000x3000bb.') : null;
-    hiresCache.set(key, url);
-    if (url) log('hi-res art:', artist, '—', album || title);
-    return url;
+    for (const t of tries) {
+      const results = await itunesSearch(t.term, t.entity);
+      const want = norm(t.want);
+      const hit = results.find((r) => artistsMatch(artist, r.artistName) && namesMatch(norm(r[t.field]), want));
+      if (hit && hit.artworkUrl100) {
+        const url = hit.artworkUrl100.replace(/\/\d+x\d+bb\./, `/${HIRES_PX}x${HIRES_PX}bb.`);
+        hiresCache.set(key, url);
+        log('hi-res art:', artist, '—', album || title, `(${t.entity} search)`);
+        return url;
+      }
+    }
+    log('no hi-res art found:', artist, '—', album, '/', title);
+    return null;
   } catch (e) {
     hiresCache.delete(key);
     return null;
@@ -327,10 +349,14 @@ function appleTvLoop() {
       let m; try { m = JSON.parse(line); } catch { continue; }
       mine.add(m.id);
       const prev = sources.get(m.id);
-      const artKey = sha([m.artist, m.album || m.title, m.art].join('|'));
+      const artKey = sha([m.artist, m.album, m.title].join('|')); // per track
       const same = prev && prev.artKey === artKey;
       let art = same ? prev.art : null;
-      if (!same && m.art) { try { const b = fs.readFileSync(m.art); art = { buf: b, type: b[0] === 0x89 ? 'image/png' : 'image/jpeg' }; } catch {} }
+      // The Apple TV's own (small) artwork often arrives a few seconds after the track
+      // starts; use it until/unless the hi-res lookup finds something better.
+      if (m.art && !(art && art.hires)) {
+        try { const b = fs.readFileSync(m.art); art = { buf: b, type: b[0] === 0x89 ? 'image/png' : 'image/jpeg' }; } catch {}
+      }
       sources.set(m.id, {
         id: m.id, kind: 'appletv', room: m.name, service: 'Apple TV', state: m.state,
         title: m.title, artist: m.artist, album: m.album, artKey, art, updated: Date.now(),
@@ -401,11 +427,32 @@ function cors(req, res) {
 const publicItem = (s) => ({
   id: s.id, kind: s.kind, room: s.room, service: s.service, state: s.state,
   title: s.title, artist: s.artist, album: s.album,
+  // v changes whenever the image does (track change, late Apple TV art, hi-res swap)
   art: s.art && (s.art.url || s.art.buf)
-    ? `/api/art?id=${encodeURIComponent(s.id)}&v=${s.artKey}${s.art.hires && !s.via ? 'h' : ''}` : null,
+    ? `/api/art?id=${encodeURIComponent(s.id)}&v=${s.via ? s.artKey : `${s.artKey}-${s.art.hires ? 'h' : s.art.buf ? 'b' + s.art.buf.length : 'u'}`}` : null,
   updated: s.updated,
   via: s.via ? s.via.replace(/^https?:\/\//, '') : undefined,
 });
+
+// Remote art (Sonos, Apple, peers) is downloaded once and kept with the source, so the
+// page gets it instantly. Started as soon as the art is known, before the page asks.
+const imageCache = new Map(); // url -> Promise<{buf,type}>
+function loadImage(url) {
+  if (!imageCache.has(url)) {
+    const p = fetchWithTimeout(url, {}, 15000).then(async (up) => {
+      if (!up.ok) throw new Error(String(up.status));
+      return { buf: await up.buffer(), type: up.headers.get('content-type') || 'image/jpeg' };
+    });
+    p.catch(() => imageCache.delete(url));
+    imageCache.set(url, p);
+    while (imageCache.size > 40) imageCache.delete(imageCache.keys().next().value);
+  }
+  return imageCache.get(url);
+}
+function prefetchArt() {
+  for (const s of sources.values()) if (s.art && s.art.url && s.state !== 'stopped') loadImage(s.art.url).catch(() => {});
+}
+setInterval(prefetchArt, 1000);
 
 async function serveArt(req, res, id) {
   const s = sources.get(id);
@@ -416,11 +463,9 @@ async function serveArt(req, res, id) {
     return res.end(art.buf);
   }
   try {
-    const up = await fetchWithTimeout(art.url, {}, 10000);
-    if (!up.ok) throw new Error(String(up.status));
-    const buf = await up.buffer();
-    res.writeHead(200, { 'Content-Type': up.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400' });
-    res.end(buf);
+    const img = await loadImage(art.url);
+    res.writeHead(200, { 'Content-Type': img.type, 'Cache-Control': 'public, max-age=86400' });
+    res.end(img.buf);
   } catch {
     res.writeHead(502); res.end();
   }

@@ -48,14 +48,47 @@ def resolve(host):
         return host
 
 
+POLL = 1.0          # seconds between now-playing checks
+ART_RETRY_FOR = 30  # keep asking for artwork this long after a track starts
+
+
+async def fetch_art(atv):
+    try:
+        art = await atv.metadata.artwork(width=1500, height=1500)
+    except Exception:
+        return None
+    if not art or not art.bytes:
+        return None
+    h = hashlib.sha1(art.bytes).hexdigest()[:12]
+    path = os.path.join(ART_DIR, h + (".png" if art.mimetype == "image/png" else ".jpg"))
+    if not os.path.exists(path):
+        with open(path, "wb") as f:
+            f.write(art.bytes)
+    return path
+
+
 async def watch(host):
     loop = asyncio.get_running_loop()
-    last = None
-    last_art = None
+    last = None          # (state, title, artist, album) last emitted
+    art_path = None      # artwork file for the current track
+    track_started = 0.0
     prev_pos = None
     prev_track = None
+    last_move = 0.0
     atv = None
     conf = None
+
+    def send(state, p):
+        emit({
+            "id": "appletv:" + conf.identifier,
+            "name": conf.name,
+            "state": state,
+            "title": clean(p.title),
+            "artist": clean(p.artist),
+            "album": clean(p.album),
+            "art": art_path,
+        })
+
     while True:
         try:
             if atv is None:
@@ -67,47 +100,38 @@ async def watch(host):
                 protocol = Protocol.DMAP if conf.get_service(Protocol.DMAP) else None
                 atv = await pyatv.connect(conf, loop, protocol=protocol) if protocol else await pyatv.connect(conf, loop)
             p = await atv.metadata.playing()
+            now = loop.time()
             state = STATE.get(p.device_state, "stopped")
-            # An Apple TV 3 receiving AirPlay reports "Paused" even while playing, so
-            # trust the position: if it moved since the last poll, it's playing.
             track = (p.title, p.artist, p.album)
             pos = p.position
-            if state == "paused" and pos is not None:
-                if prev_track == track and prev_pos is not None and pos != prev_pos:
-                    state = "playing"
-                elif prev_track is not None and prev_track != track and pos < 5:
-                    state = "playing"  # a new track just started
+            new_track = track != prev_track
+            # An Apple TV 3 receiving AirPlay reports "Paused" even while playing, so
+            # trust the position: if it moved in the last few seconds, it's playing.
+            if pos is not None and (new_track or pos != prev_pos):
+                last_move = now
+            if state == "paused" and pos is not None and now - last_move < 3:
+                state = "playing"
             prev_pos, prev_track = pos, track
-            key = (state, p.title, p.artist, p.album)
-            if key != last:
+
+            if new_track:
+                old = art_path
                 art_path = None
-                if state != "stopped":
+                track_started = now
+                if old:
                     try:
-                        art = await atv.metadata.artwork(width=1500, height=1500)
-                        if art and art.bytes:
-                            h = hashlib.sha1(art.bytes).hexdigest()[:12]
-                            art_path = os.path.join(ART_DIR, h + (".png" if art.mimetype == "image/png" else ".jpg"))
-                            with open(art_path, "wb") as f:
-                                f.write(art.bytes)
-                    except Exception:
-                        art_path = None
-                if last_art and last_art != art_path:
-                    try:
-                        os.remove(last_art)
+                        os.remove(old)
                     except OSError:
                         pass
-                last_art = art_path
-                emit({
-                    "id": "appletv:" + conf.identifier,
-                    "name": conf.name,
-                    "state": state,
-                    "title": clean(p.title),
-                    "artist": clean(p.artist),
-                    "album": clean(p.album),
-                    "art": art_path,
-                })
+
+            key = (state,) + track
+            if key != last:
+                send(state, p)            # title first, without waiting for artwork
                 last = key
-            await asyncio.sleep(2)
+            if state != "stopped" and art_path is None and now - track_started < ART_RETRY_FOR:
+                art_path = await fetch_art(atv)
+                if art_path:
+                    send(state, p)        # artwork arrived (often a few seconds late)
+            await asyncio.sleep(POLL)
         except Exception as e:  # disconnected, asleep, unreachable: retry
             if atv is not None:
                 try:
@@ -120,7 +144,7 @@ async def watch(host):
                     emit({"id": "appletv:" + conf.identifier, "name": conf.name, "state": "stopped",
                           "title": "", "artist": "", "album": "", "art": None, "error": str(e)})
                 last = ("stopped", None, None, None)
-            await asyncio.sleep(15)
+            await asyncio.sleep(5)
 
 
 async def main(hosts):
