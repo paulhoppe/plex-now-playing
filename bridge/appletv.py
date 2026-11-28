@@ -52,6 +52,8 @@ async def watch(host):
     loop = asyncio.get_running_loop()
     last = None
     last_art = None
+    prev_pos = None
+    prev_track = None
     atv = None
     conf = None
     while True:
@@ -66,6 +68,16 @@ async def watch(host):
                 atv = await pyatv.connect(conf, loop, protocol=protocol) if protocol else await pyatv.connect(conf, loop)
             p = await atv.metadata.playing()
             state = STATE.get(p.device_state, "stopped")
+            # An Apple TV 3 receiving AirPlay reports "Paused" even while playing, so
+            # trust the position: if it moved since the last poll, it's playing.
+            track = (p.title, p.artist, p.album)
+            pos = p.position
+            if state == "paused" and pos is not None:
+                if prev_track == track and prev_pos is not None and pos != prev_pos:
+                    state = "playing"
+                elif prev_track is not None and prev_track != track and pos < 5:
+                    state = "playing"  # a new track just started
+            prev_pos, prev_track = pos, track
             key = (state, p.title, p.artist, p.album)
             if key != last:
                 art_path = None
